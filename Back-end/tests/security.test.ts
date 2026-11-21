@@ -534,24 +534,27 @@ describe('Security Hardening & Vulnerability Regression Suite', () => {
       .send({});
     expect(blockedSpoof.status).toBe(429);
 
-    // With trustProxy=1 behind a reverse proxy, each forwarded client IP gets its own bucket
+    // With trustProxy=1 behind a TLS-terminating reverse proxy, each forwarded client IP gets its own bucket
     const proxyApp = createApp({ db, enableRateLimit: true, trustProxy: 1 });
     for (let i = 0; i < 20; i++) {
       const res = await request(proxyApp)
         .post('/api/v1/auth/device')
         .set('X-Forwarded-For', '198.51.100.10')
+        .set('X-Forwarded-Proto', 'https')
         .send({});
       expect(res.status).toBe(201);
     }
     const clientALimited = await request(proxyApp)
       .post('/api/v1/auth/device')
       .set('X-Forwarded-For', '198.51.100.10')
+      .set('X-Forwarded-Proto', 'https')
       .send({});
     expect(clientALimited.status).toBe(429);
 
     const clientBAllowed = await request(proxyApp)
       .post('/api/v1/auth/device')
       .set('X-Forwarded-For', '198.51.100.20')
+      .set('X-Forwarded-Proto', 'https')
       .send({});
     expect(clientBAllowed.status).toBe(201);
   });

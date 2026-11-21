@@ -11,9 +11,11 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "audio:generate": "tsx src/scripts/generateAmbientAudio.ts"
   },
   "dependencies": {
+    "@elevenlabs/elevenlabs-js": "^2.79.0",
     "better-sqlite3": "^11.7.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",

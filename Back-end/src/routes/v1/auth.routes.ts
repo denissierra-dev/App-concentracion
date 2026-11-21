@@ -6,6 +6,7 @@ import type { AppDatabase } from '../../db/database.js';
 import { AppError } from '../../errors/AppError.js';
 import type { EventLogRepository } from '../../repositories/eventLogRepository.js';
 import type { UserRepository } from '../../repositories/userRepository.js';
+import { isLocalHostname } from '../../security/network.js';
 import {
   CONTROL_AND_BIDI_TEST_REGEX,
   nonNilUuidSchema,
@@ -115,40 +116,45 @@ const sessionIdParamSchema = z.object({
   id: nonNilUuidSchema,
 });
 
-function setSessionCookie(res: Response, token: string, persistent: boolean, expiresAt: number): void {
+function writeSessionCookie(
+  res: Response,
+  value: string,
+  options: { maxAgeSec?: number; isSecure: boolean }
+): void {
   const attributes = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    `${SESSION_COOKIE_NAME}=${value}`,
     'Path=/api/v1',
     'HttpOnly',
     'SameSite=Lax',
   ];
 
-  if (persistent) {
-    const maxAgeSec = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
-    attributes.push(`Max-Age=${maxAgeSec}`);
+  if (options.maxAgeSec !== undefined) {
+    attributes.push(`Max-Age=${options.maxAgeSec}`);
   }
 
-  if (process.env.NODE_ENV === 'production') {
+  // Tie Secure to actual HTTPS transport so local HTTP keeps working while external HTTPS stays hardened.
+  if (options.isSecure) {
     attributes.push('Secure');
   }
 
   res.setHeader('Set-Cookie', attributes.join('; '));
 }
 
-function clearSessionCookie(res: Response): void {
-  const attributes = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/api/v1',
-    'HttpOnly',
-    'SameSite=Lax',
-    'Max-Age=0',
-  ];
+function setSessionCookie(
+  res: Response,
+  token: string,
+  persistent: boolean,
+  expiresAt: number,
+  isSecure: boolean
+): void {
+  const maxAgeSec = persistent
+    ? Math.max(60, Math.floor((expiresAt - Date.now()) / 1000))
+    : undefined;
+  writeSessionCookie(res, encodeURIComponent(token), { maxAgeSec, isSecure });
+}
 
-  if (process.env.NODE_ENV === 'production') {
-    attributes.push('Secure');
-  }
-
-  res.setHeader('Set-Cookie', attributes.join('; '));
+function clearSessionCookie(res: Response, isSecure: boolean): void {
+  writeSessionCookie(res, '', { maxAgeSec: 0, isSecure });
 }
 
 export interface AuthRouterDeps {
@@ -158,11 +164,15 @@ export interface AuthRouterDeps {
   authService: AuthService;
   authenticate: RequestHandler;
   allowedOrigins?: ReadonlySet<string>;
+  enforceExternalHttps?: boolean;
+  allowPrivateNetworkHttp?: boolean;
 }
 
 function assertAllowedRedirectUri(
   redirectUri: string | undefined,
-  allowedOrigins?: ReadonlySet<string>
+  allowedOrigins: ReadonlySet<string> | undefined,
+  enforceExternalHttps: boolean,
+  allowPrivateNetworkHttp: boolean
 ): void {
   if (!redirectUri) {
     return;
@@ -177,6 +187,14 @@ function assertAllowedRedirectUri(
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new AppError(400, 'VALIDATION_ERROR', 'Invalid redirectUri protocol');
+  }
+
+  if (
+    enforceExternalHttps &&
+    parsed.protocol !== 'https:' &&
+    !isLocalHostname(parsed.hostname, allowPrivateNetworkHttp)
+  ) {
+    throw new AppError(400, 'VALIDATION_ERROR', 'External redirectUri must use https://');
   }
 
   if (parsed.username || parsed.password) {
@@ -195,6 +213,8 @@ export function createAuthRouter({
   authService,
   authenticate,
   allowedOrigins,
+  enforceExternalHttps = true,
+  allowPrivateNetworkHttp = false,
 }: AuthRouterDeps): Router {
   const router = Router();
 
@@ -227,7 +247,7 @@ export function createAuthRouter({
         clientTimestamp: body.clientTimestamp,
       });
 
-      setSessionCookie(res, result.token, result.rememberMe, result.expiresAt);
+      setSessionCookie(res, result.token, result.rememberMe, result.expiresAt, req.secure);
       res.status(201).json(result);
     } catch (err) {
       next(err);
@@ -252,7 +272,7 @@ export function createAuthRouter({
         clientTimestamp: body.clientTimestamp,
       });
 
-      setSessionCookie(res, result.token, result.rememberMe, result.expiresAt);
+      setSessionCookie(res, result.token, result.rememberMe, result.expiresAt, req.secure);
       res.status(200).json(result);
     } catch (err) {
       next(err);
@@ -266,7 +286,12 @@ export function createAuthRouter({
   router.post('/google', async (req, res, next) => {
     try {
       const body = googleSignInSchema.parse(req.body ?? {});
-      assertAllowedRedirectUri(body.redirectUri, allowedOrigins);
+      assertAllowedRedirectUri(
+        body.redirectUri,
+        allowedOrigins,
+        enforceExternalHttps,
+        allowPrivateNetworkHttp
+      );
       const userAgent = stripControlAndBidiChars(req.header('user-agent') ?? '', 200) || null;
 
       const result = await authService.signInWithGoogle({
@@ -280,7 +305,7 @@ export function createAuthRouter({
         clientTimestamp: body.clientTimestamp,
       });
 
-      setSessionCookie(res, result.token, result.rememberMe, result.expiresAt);
+      setSessionCookie(res, result.token, result.rememberMe, result.expiresAt, req.secure);
       res.status(result.created ? 201 : 200).json(result);
     } catch (err) {
       next(err);
@@ -296,7 +321,12 @@ export function createAuthRouter({
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication context missing');
       }
       const body = linkGoogleSchema.parse(req.body ?? {});
-      assertAllowedRedirectUri(body.redirectUri, allowedOrigins);
+      assertAllowedRedirectUri(
+        body.redirectUri,
+        allowedOrigins,
+        enforceExternalHttps,
+        allowPrivateNetworkHttp
+      );
       const user = await authService.linkGoogleAccount({
         userId: req.auth.user.id,
         idToken: body.idToken ?? body.credential,
@@ -320,7 +350,7 @@ export function createAuthRouter({
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication context missing');
       }
       const result = authService.logoutCurrent(req.auth.user.id, req.auth.authSession?.id);
-      clearSessionCookie(res);
+      clearSessionCookie(res, req.secure);
       res.json(result);
     } catch (err) {
       next(err);
@@ -336,7 +366,7 @@ export function createAuthRouter({
         throw new AppError(401, 'UNAUTHORIZED', 'Authentication context missing');
       }
       const result = authService.logoutAll(req.auth.user.id);
-      clearSessionCookie(res);
+      clearSessionCookie(res, req.secure);
       res.json(result);
     } catch (err) {
       next(err);
@@ -369,7 +399,7 @@ export function createAuthRouter({
       const { id } = sessionIdParamSchema.parse(req.params);
       const result = authService.revokeSession(req.auth.user.id, id);
       if (req.auth.authSession?.id === id) {
-        clearSessionCookie(res);
+        clearSessionCookie(res, req.secure);
       }
       res.json(result);
     } catch (err) {

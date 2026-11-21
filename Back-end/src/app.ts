@@ -16,6 +16,7 @@ import { createAuthenticateMiddleware } from './middleware/authenticate.js';
 import { createCsrfCookieGuard } from './middleware/csrfGuard.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import { createRateLimiter } from './middleware/rateLimit.js';
+import { createTransportSecurityMiddleware } from './middleware/transportSecurity.js';
 import { AuthSessionRepository } from './repositories/authSessionRepository.js';
 import { EventLogRepository } from './repositories/eventLogRepository.js';
 import { SearchHistoryRepository } from './repositories/searchHistoryRepository.js';
@@ -24,6 +25,7 @@ import { StatsRepository } from './repositories/statsRepository.js';
 import { TaskRepository } from './repositories/taskRepository.js';
 import { UserRepository } from './repositories/userRepository.js';
 import { createV1Router } from './routes/v1/index.js';
+import { isLocalHostname } from './security/network.js';
 import { safeJsonReviver } from './security/validators.js';
 import { AuthService, type AuthServiceConfig } from './services/authService.js';
 import { PreferenceService } from './services/preferenceService.js';
@@ -49,12 +51,19 @@ export interface CreateAppOptions {
   searchFetchImpl?: typeof fetch;
   enableRateLimit?: boolean;
   trustProxy?: boolean | number | string | string[];
+  enforceExternalHttps?: boolean;
+  allowPrivateNetworkHttp?: boolean;
+  hstsMaxAgeSec?: number;
 }
 
 const DEFAULT_AUDIO_DIR = path.resolve(import.meta.dirname, '../assets/audio');
 const DEFAULT_CORS_ORIGIN = 'http://localhost:5173';
 
-function parseCorsOrigins(rawCorsOrigin?: string): Set<string> {
+function parseCorsOrigins(
+  rawCorsOrigin: string | undefined,
+  enforceExternalHttps: boolean,
+  allowPrivateNetworkHttp: boolean
+): Set<string> {
   const configured = (rawCorsOrigin ?? DEFAULT_CORS_ORIGIN)
     .split(',')
     .map((entry) => entry.trim())
@@ -73,6 +82,16 @@ function parseCorsOrigins(rawCorsOrigin?: string): Set<string> {
     const parsed = new URL(item);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error(`Invalid CORS origin protocol: ${parsed.protocol}`);
+    }
+    if (
+      enforceExternalHttps &&
+      process.env.NODE_ENV === 'production' &&
+      parsed.protocol !== 'https:' &&
+      !isLocalHostname(parsed.hostname, allowPrivateNetworkHttp)
+    ) {
+      throw new Error(
+        `Insecure HTTP CORS origin "${parsed.origin}" is disallowed in production; external origins must use https://`
+      );
     }
     allowlist.add(parsed.origin);
   }
@@ -170,7 +189,13 @@ export function createApp(options: CreateAppOptions): Express {
     );
   const authenticate = createAuthenticateMiddleware(authProvider);
   const enableRateLimit = options.enableRateLimit ?? process.env.NODE_ENV !== 'test';
-  const allowedCorsOrigins = parseCorsOrigins(options.corsOrigin);
+  const enforceExternalHttps = options.enforceExternalHttps ?? true;
+  const allowPrivateNetworkHttp = options.allowPrivateNetworkHttp ?? false;
+  const allowedCorsOrigins = parseCorsOrigins(
+    options.corsOrigin,
+    enforceExternalHttps,
+    allowPrivateNetworkHttp
+  );
 
   app.disable('x-powered-by');
   app.use(
@@ -184,6 +209,7 @@ export function createApp(options: CreateAppOptions): Express {
         },
       },
       frameguard: { action: 'deny' },
+      hsts: false,
       referrerPolicy: { policy: 'no-referrer' },
     })
   );
@@ -194,6 +220,13 @@ export function createApp(options: CreateAppOptions): Express {
     );
     next();
   });
+  app.use(
+    createTransportSecurityMiddleware({
+      enforceExternalHttps,
+      allowPrivateNetworkHttp,
+      hstsMaxAgeSec: options.hstsMaxAgeSec,
+    })
+  );
   app.use(
     cors({
       origin: buildCorsOriginValidator(allowedCorsOrigins),
@@ -245,6 +278,8 @@ export function createApp(options: CreateAppOptions): Express {
       authenticate,
       enableRateLimit,
       allowedCorsOrigins,
+      enforceExternalHttps,
+      allowPrivateNetworkHttp,
     })
   );
 

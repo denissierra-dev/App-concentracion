@@ -40,12 +40,19 @@ export async function startGoogleOAuthRedirect(params: {
   const codeVerifier = randomBase64Url(48);
   const codeChallenge = await computeS256Challenge(codeVerifier);
 
-  safeStorage.setGooglePkce({
+  const saved = safeStorage.setGooglePkce({
     state,
     codeVerifier,
     mode: params.mode,
     rememberMe: params.rememberMe,
+    createdAt: Date.now(),
   });
+  if (!saved) {
+    throw new SecurityValidationError(
+      'No se pudo iniciar la verificación de Google porque sessionStorage no está disponible.',
+      'PKCE_STORAGE_UNAVAILABLE'
+    );
+  }
 
   const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   authUrl.searchParams.set('client_id', cleanClientId);

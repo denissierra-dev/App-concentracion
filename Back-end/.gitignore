@@ -8,3 +8,5 @@ data/
 coverage/
 package-lock.json
 docs/
+# Local secrets written by `elevenlabs onboard`
+/.env.local

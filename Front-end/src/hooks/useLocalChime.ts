@@ -1,9 +1,19 @@
-import { useCallback, useRef } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type { PhaseType } from '../domain/types';
 import { sanitizePlainText } from '../security/validators';
 
 export function useLocalChime() {
   const audioCtxRef = useRef<AudioContext | null>(null);
+
+  useEffect(() => {
+    return () => {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      if (ctx && ctx.state !== 'closed') {
+        void ctx.close().catch(() => undefined);
+      }
+    };
+  }, []);
 
   const playTransitionChime = useCallback((nextPhase: PhaseType | 'completed') => {
     try {

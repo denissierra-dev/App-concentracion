@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, ApiClientError } from '../src/api/client';
 import { startGoogleOAuthRedirect } from '../src/security/pkce';
-import { safeStorage } from '../src/security/safeStorage';
+import { GOOGLE_PKCE_TTL_MS, safeStorage } from '../src/security/safeStorage';
 import {
   assertNoInjectionChars,
   assertSafeApiPath,
@@ -575,18 +575,26 @@ describe('Front-end Strict Security & Anti-Injection Layer', () => {
       }).success
     ).toBe(true);
 
-    // Session-only token (rememberMe = false -> sessionStorage only)
-    expect(safeStorage.setAuthToken('ephemeral_token_value', false)).toBe(true);
-    expect(safeStorage.getAuthToken()).toBe('ephemeral_token_value');
-    expect(window.sessionStorage.length).toBeGreaterThan(0);
+    // F3: Bearer tokens are never persisted in localStorage/sessionStorage (HttpOnly cookie only)
+    window.localStorage.setItem('deepwork:v1:authToken', JSON.stringify('legacy_token_value'));
+    expect(safeStorage.getAuthToken()).toBeNull();
+    expect(window.localStorage.getItem('deepwork:v1:authToken')).toBeNull();
 
-    // Persistent token (rememberMe = true -> localStorage)
-    expect(safeStorage.setAuthToken('persistent_token_value', true)).toBe(true);
-    expect(safeStorage.getAuthToken()).toBe('persistent_token_value');
-    safeStorage.clearAuthToken();
+    expect(safeStorage.setAuthToken('ephemeral_token_value', false)).toBe(false);
+    expect(safeStorage.setAuthToken('persistent_token_value', true)).toBe(false);
+    expect(window.localStorage.getItem('deepwork:v1:authToken')).toBeNull();
+    expect(window.sessionStorage.getItem('deepwork:v1:authToken')).toBeNull();
     expect(safeStorage.getAuthToken()).toBeNull();
 
-    // PKCE state validation & purge on tampering (RFC 7636 requires >=43 chars codeVerifier)
+    // F5: activeUserId UUID validation & persistence
+    const userUuid = '11111111-1111-4111-8111-111111111111';
+    expect(safeStorage.setActiveUserId('not-a-uuid')).toBe(false);
+    expect(safeStorage.setActiveUserId(userUuid)).toBe(true);
+    expect(safeStorage.getActiveUserId()).toBe(userUuid);
+    safeStorage.clearActiveUserId();
+    expect(safeStorage.getActiveUserId()).toBeNull();
+
+    // PKCE state validation, TTL expiration & purge on tampering (RFC 7636 requires >=43 chars codeVerifier)
     expect(
       safeStorage.setGooglePkce({
         state: 'state_token_123456',
@@ -604,8 +612,48 @@ describe('Front-end Strict Security & Anti-Injection Layer', () => {
       })
     ).toBe(true);
     expect(safeStorage.getGooglePkce()?.state).toBe('state_token_123456');
+
+    // F2: Expired PKCE state (>10 min) is automatically rejected & purged
+    expect(
+      safeStorage.setGooglePkce({
+        state: 'expired_state_123456',
+        codeVerifier: 'verifier_value_abcdef1234567890_ghijklmnopqrstuvwxyz',
+        mode: 'login',
+        rememberMe: true,
+        createdAt: Date.now() - GOOGLE_PKCE_TTL_MS - 1000,
+      })
+    ).toBe(true);
+    expect(safeStorage.getGooglePkce()).toBeNull();
+    expect(window.sessionStorage.getItem('deepwork:v1:googlePkce')).toBeNull();
+
     safeStorage.clearGooglePkce();
     expect(safeStorage.getGooglePkce()).toBeNull();
+  });
+
+  it('aborts Google OAuth redirect cleanly if sessionStorage fails to persist PKCE state', async () => {
+    const assignSpy = vi.fn();
+    const originalLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, origin: 'http://localhost:5173', assign: assignSpy },
+    });
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError');
+    });
+
+    try {
+      await expect(
+        startGoogleOAuthRedirect({
+          clientId: 'valid-client-id.apps.googleusercontent.com',
+          mode: 'login',
+          rememberMe: true,
+        })
+      ).rejects.toThrow(SecurityValidationError);
+      expect(assignSpy).not.toHaveBeenCalled();
+    } finally {
+      setItemSpy.mockRestore();
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+    }
   });
 
   it('validates Google OAuth inputs, rejects unsafe export content-types, and blocks invalid OAuth clientId', async () => {

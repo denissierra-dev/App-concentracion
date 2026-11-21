@@ -8,7 +8,7 @@ const PRODUCTION_CSP = [
   "script-src 'self'",
   "style-src 'self'",
   "style-src-attr 'none'",
-  "img-src 'self' data:",
+  "img-src 'self' data: https://lh3.googleusercontent.com https://*.googleusercontent.com",
   "media-src 'self'",
   "connect-src 'self'",
   "font-src 'self'",

@@ -28,7 +28,7 @@ interface TasksPanelProps {
     userPriority: UserTaskPriority;
     tags: string[];
     dueAt: number | null;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
   onToggleComplete: (task: Task) => Promise<void>;
   onUpdateTask: (
     taskId: string,
@@ -39,7 +39,7 @@ interface TasksPanelProps {
       tags: string[];
       dueAt: number | null;
     }
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   onDeleteTask: (taskId: string) => Promise<void>;
 }
 
@@ -135,12 +135,14 @@ export const TasksPanel = memo(function TasksPanel({
   const [newDueAt, setNewDueAt] = useState('');
   const [showDetails, setShowDetails] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
 
   const [searchDraft, setSearchDraft] = useState(query.search ?? '');
   const [searchError, setSearchError] = useState<string | null>(null);
   const [showFilters, setShowFilters] = useState(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const expandedTaskRef = useRef<HTMLLIElement | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -226,20 +228,31 @@ export const TasksPanel = memo(function TasksPanel({
       return;
     }
 
-    setNewTitle('');
-    setNewDescription('');
-    setNewPriority('LOW');
-    setNewTagsInput('');
-    setNewDueAt('');
-    setShowDetails(false);
+    setIsCreating(true);
+    try {
+      const result = await onCreateTask({
+        title: parsed.data.title,
+        description: parsed.data.description ?? null,
+        userPriority: parsed.data.userPriority ?? 'LOW',
+        tags: parsed.data.tags ?? [],
+        dueAt: parsed.data.dueAt ?? null,
+      });
+      if (result === false) {
+        setFormError('No se pudo guardar la tarea; tus datos se conservaron.');
+        return;
+      }
 
-    await onCreateTask({
-      title: parsed.data.title,
-      description: parsed.data.description ?? null,
-      userPriority: parsed.data.userPriority ?? 'LOW',
-      tags: parsed.data.tags ?? [],
-      dueAt: parsed.data.dueAt ?? null,
-    });
+      setNewTitle('');
+      setNewDescription('');
+      setNewPriority('LOW');
+      setNewTagsInput('');
+      setNewDueAt('');
+      setShowDetails(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'No se pudo crear la tarea');
+    } finally {
+      setIsCreating(false);
+    }
   };
 
   const handleSearchSubmit = (e: FormEvent) => {
@@ -301,14 +314,25 @@ export const TasksPanel = memo(function TasksPanel({
       return;
     }
 
-    setEditingId(null);
-    await onUpdateTask(taskId, {
-      title: parsed.data.title ?? editTitle.trim(),
-      description: parsed.data.description ?? null,
-      userPriority: parsed.data.userPriority ?? editPriority,
-      tags: parsed.data.tags ?? [],
-      dueAt: parsed.data.dueAt ?? null,
-    });
+    setIsSavingEdit(true);
+    try {
+      const result = await onUpdateTask(taskId, {
+        title: parsed.data.title ?? editTitle.trim(),
+        description: parsed.data.description ?? null,
+        userPriority: parsed.data.userPriority ?? editPriority,
+        tags: parsed.data.tags ?? [],
+        dueAt: parsed.data.dueAt ?? null,
+      });
+      if (result === false) {
+        setEditError('No se pudo actualizar la tarea; tus cambios se conservaron.');
+        return;
+      }
+      setEditingId(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'No se pudo actualizar la tarea');
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
   const activeStatus = query.status ?? 'all';
@@ -399,7 +423,7 @@ export const TasksPanel = memo(function TasksPanel({
             <button
               type="submit"
               className="min-h-10 cursor-pointer rounded-2xl bg-accent px-4 py-2 text-sm font-bold text-accent-ink shadow-sm transition hover:bg-accent-hover active:scale-[0.98] disabled:opacity-55"
-              disabled={isBusy}
+              disabled={isBusy || isCreating}
             >
               Agregar
             </button>
@@ -739,7 +763,8 @@ export const TasksPanel = memo(function TasksPanel({
                       </button>
                       <button
                         type="submit"
-                        className="cursor-pointer rounded-lg bg-brand px-3 py-1 text-xs font-semibold text-brand-ink hover:bg-brand-hover"
+                        disabled={isBusy || isSavingEdit}
+                        className="cursor-pointer rounded-lg bg-brand px-3 py-1 text-xs font-semibold text-brand-ink hover:bg-brand-hover disabled:opacity-55"
                       >
                         Guardar
                       </button>

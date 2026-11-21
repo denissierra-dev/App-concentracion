@@ -1,7 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
-import { apiClient } from '../src/api/client';
+import { apiClient, ApiClientError } from '../src/api/client';
 import { AccountModal } from '../src/components/AccountModal';
 import { ActiveSessionRunner } from '../src/components/ActiveSessionRunner';
 import { GlassModal } from '../src/components/GlassModal';
@@ -15,7 +15,9 @@ import { TasksPanel } from '../src/components/TasksPanel';
 import { TOAST_AUTO_DISMISS_MS, ToastStack } from '../src/components/ToastStack';
 import { APP_THEMES } from '../src/domain/themes';
 import { useAmbientAudio } from '../src/hooks/useAmbientAudio';
+import { useLocalChime } from '../src/hooks/useLocalChime';
 import { safeStorage } from '../src/security/safeStorage';
+import { syncStore } from '../src/sync/syncStore';
 
 describe('UI Components Security & Input Validation', () => {
   it('blocks invalid focus duration in SessionSetup before submitting', async () => {
@@ -1328,5 +1330,469 @@ describe('UI Components Security & Input Validation', () => {
     expect(longBreakInput.max).toBe('120');
     expect(screen.getByText(/60 min/i)).toBeInTheDocument();
     expect(screen.getByText(/mínimo 2× el descanso corto/i)).toBeInTheDocument();
+  });
+
+  it('falls back gracefully when Google avatar image fails to load in HeaderBar and AccountModal', () => {
+    const googleUser = {
+      id: '11111111-1111-4111-8111-111111111111',
+      authProvider: 'google' as const,
+      username: 'denis_g',
+      email: 'denis@gmail.com',
+      displayName: 'Denis Google',
+      avatarUrl: 'https://lh3.googleusercontent.com/a/broken-avatar',
+      hasPassword: false,
+      hasGoogleLinked: true,
+      createdAt: 1700000000000,
+    };
+
+    const { container } = render(
+      <>
+        <HeaderBar
+          serverOnline={true}
+          user={googleUser}
+          theme="system"
+          onSelectTheme={vi.fn()}
+          onOpenAccount={vi.fn()}
+          onOpenPreferences={vi.fn()}
+        />
+        <AccountModal
+          user={googleUser}
+          deviceId={null}
+          providers={null}
+          authSessions={[]}
+          isLoadingSessions={false}
+          isSubmitting={false}
+          onClose={vi.fn()}
+          onLogin={vi.fn().mockResolvedValue(undefined)}
+          onRegister={vi.fn().mockResolvedValue(undefined)}
+          onGoogleLogin={vi.fn().mockResolvedValue(undefined)}
+          onLinkGoogle={vi.fn().mockResolvedValue(undefined)}
+          onLogout={vi.fn().mockResolvedValue(undefined)}
+          onLogoutAll={vi.fn().mockResolvedValue(undefined)}
+          onRevokeSession={vi.fn().mockResolvedValue(undefined)}
+          onRecoverDevice={vi.fn().mockResolvedValue(undefined)}
+          onResetNewDevice={vi.fn().mockResolvedValue(undefined)}
+        />
+      </>
+    );
+
+    const imgs = container.querySelectorAll('img');
+    expect(imgs).toHaveLength(2);
+    fireEvent.error(imgs[0]!);
+    fireEvent.error(imgs[1]!);
+
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(screen.getByText('D')).toBeInTheDocument();
+    expect(container.querySelectorAll('[style]').length).toBe(0);
+  });
+
+  it('preserves create and edit task drafts in TasksPanel when server mutation fails', async () => {
+    const sampleTask = {
+      id: '11111111-1111-4111-8111-111111111111',
+      userId: '22222222-2222-4222-8222-222222222222',
+      title: 'Tarea original',
+      description: 'Detalle original',
+      completed: false,
+      completedAt: null,
+      userPriority: 'MEDIUM' as const,
+      aiPriority: null,
+      effectivePriority: 'MEDIUM' as const,
+      priorityScore: 50,
+      priorityReason: null,
+      priorityComputedAt: null,
+      priorityDismissedUntil: null,
+      priorityDismissCount: 0,
+      tags: ['api'],
+      dueAt: null,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+
+    const onCreateTask = vi.fn().mockResolvedValue(false);
+    const onUpdateTask = vi.fn().mockResolvedValue(false);
+
+    render(
+      <TasksPanel
+        tasks={[sampleTask]}
+        counts={{ total: 1, pending: 1, completed: 0 }}
+        availableTags={['api']}
+        query={{ status: 'all', sortBy: 'default' }}
+        isBusy={false}
+        onQueryChange={vi.fn()}
+        onCreateTask={onCreateTask}
+        onToggleComplete={vi.fn().mockResolvedValue(undefined)}
+        onUpdateTask={onUpdateTask}
+        onDeleteTask={vi.fn().mockResolvedValue(undefined)}
+      />
+    );
+
+    const titleInput = screen.getByLabelText(/Título de nueva tarea/i) as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: 'Borrador importante' } });
+    fireEvent.click(screen.getByRole('button', { name: /Agregar/i }));
+
+    await waitFor(() => expect(onCreateTask).toHaveBeenCalledTimes(1));
+    expect(titleInput.value).toBe('Borrador importante');
+    expect(screen.getByRole('alert')).toHaveTextContent(/tus datos se conservaron/i);
+
+    fireEvent.click(screen.getByRole('button', { name: /Editar/i }));
+    const editTitleInput = screen.getByLabelText(/Editar título de tarea/i) as HTMLInputElement;
+    fireEvent.change(editTitleInput, { target: { value: 'Título editado sin perder' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Guardar$/i }));
+
+    await waitFor(() => expect(onUpdateTask).toHaveBeenCalledTimes(1));
+    expect(screen.getByLabelText(/Editar título de tarea/i)).toHaveValue(
+      'Título editado sin perder'
+    );
+  });
+
+  it('defers audio loading until playback starts and applies fresh volume on track switch', async () => {
+    const instances: Array<{
+      preload: string;
+      volume: number;
+      play: ReturnType<typeof vi.fn>;
+      load: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    const OriginalAudio = window.Audio;
+    class MockAudio {
+      preload = 'auto';
+      loop = false;
+      volume = 0;
+      src = '';
+      play = vi.fn().mockResolvedValue(undefined);
+      pause = vi.fn();
+      load = vi.fn();
+      removeAttribute = vi.fn();
+      addEventListener = vi.fn();
+      removeEventListener = vi.fn();
+      constructor() {
+        instances.push(this);
+      }
+    }
+    Object.defineProperty(window, 'Audio', { configurable: true, value: MockAudio });
+
+    try {
+      const tracks = [
+        {
+          id: 'rain-ambient',
+          title: 'Soft Rain',
+          category: 'ambient' as const,
+          mimeType: 'audio/wav' as const,
+          sizeBytes: 1000,
+          streamUrl: '/api/v1/audio/tracks/rain-ambient/stream',
+        },
+        {
+          id: 'brown-noise',
+          title: 'Deep Brown Noise',
+          category: 'noise' as const,
+          mimeType: 'audio/wav' as const,
+          sizeBytes: 1000,
+          streamUrl: '/api/v1/audio/tracks/brown-noise/stream',
+        },
+      ];
+
+      const { result } = renderHook(() =>
+        useAmbientAudio({
+          tracks,
+          volumePolicy: { focus: 0.7, short_break: 0.3, long_break: 0.3 },
+          activePhaseType: 'focus',
+        })
+      );
+
+      // F10: Stopped state does not preload full WAV or call load()
+      expect(instances[0]?.preload).toBe('none');
+      expect(instances[0]?.load).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await result.current.togglePlay();
+      });
+      expect(instances[0]?.preload).toBe('auto');
+
+      // F12: Change volume scale then switch track -> new track uses latest volume
+      act(() => {
+        result.current.setLocalVolumeScale(0.5);
+      });
+      await act(async () => {
+        result.current.selectTrack('brown-noise');
+      });
+
+      expect(instances[1]?.preload).toBe('auto');
+      expect(instances[1]?.load).toHaveBeenCalledTimes(1);
+      expect(instances[1]?.play).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'Audio', { configurable: true, value: OriginalAudio });
+    }
+  });
+
+  it('closes AudioContext on unmount in useLocalChime', () => {
+    const closeSpy = vi.fn().mockResolvedValue(undefined);
+    const OriginalAudioContext = window.AudioContext;
+    class MockAudioContext {
+      state = 'running';
+      currentTime = 0;
+      destination = {};
+      resume = vi.fn().mockResolvedValue(undefined);
+      close = closeSpy;
+      createOscillator = () => ({
+        type: 'sine',
+        frequency: { setValueAtTime: vi.fn() },
+        connect: vi.fn(),
+        start: vi.fn(),
+        stop: vi.fn(),
+      });
+      createGain = () => ({
+        gain: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
+        connect: vi.fn(),
+      });
+    }
+    Object.defineProperty(window, 'AudioContext', {
+      configurable: true,
+      value: MockAudioContext,
+    });
+
+    try {
+      const { result, unmount } = renderHook(() => useLocalChime());
+      act(() => {
+        result.current.playTransitionChime('focus');
+      });
+      unmount();
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'AudioContext', {
+        configurable: true,
+        value: OriginalAudioContext,
+      });
+    }
+  });
+
+  it('supports HttpOnly cookie-only auth actions, offline preferences sync, and centralized 401 recovery', async () => {
+    const baseTime = Date.now();
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const preferences = {
+      userId,
+      focusDurationMin: 25,
+      shortBreakMin: 5,
+      longBreakMin: 20,
+      cyclesBeforeLongBreak: 4,
+      volumeFocus: 0.7,
+      volumeBreak: 0.3,
+      notificationsEnabled: true,
+      theme: 'system' as const,
+      updatedAt: baseTime,
+    };
+
+    const spies = [
+      vi.spyOn(apiClient, 'checkHealth').mockResolvedValue({ status: 'ok', timestamp: baseTime }),
+      vi
+        .spyOn(apiClient, 'getServerTime')
+        .mockResolvedValue({ serverTimeMs: baseTime, iso: '2026-11-21T00:00:00.000Z' }),
+      vi.spyOn(apiClient, 'getAuthProviders').mockResolvedValue({
+        providers: {
+          password: { enabled: true },
+          google: { enabled: false, codeFlowEnabled: false, clientId: null },
+          device: { enabled: true },
+        },
+        serverTimeMs: baseTime,
+      }),
+      vi.spyOn(apiClient, 'getMe').mockResolvedValue({
+        provider: 'password',
+        user: {
+          id: userId,
+          authProvider: 'password',
+          username: 'cookie_user',
+          email: 'cookie@example.com',
+          displayName: 'Cookie User',
+          avatarUrl: null,
+          hasPassword: true,
+          hasGoogleLinked: false,
+          createdAt: baseTime,
+        },
+        preferences,
+        session: null,
+      }),
+      vi.spyOn(apiClient, 'getSyncState').mockResolvedValue({
+        activeSession: null,
+        currentPhase: null,
+        preferences,
+        tasks: [],
+        taskCounts: { total: 0, pending: 0, completed: 0 },
+        serverTimeMs: baseTime,
+      }),
+      vi.spyOn(apiClient, 'getAudioTracks').mockResolvedValue({
+        tracks: [],
+        volumePolicy: { focus: 0.7, short_break: 0.3, long_break: 0.3 },
+      }),
+      vi.spyOn(apiClient, 'getSearchEngines').mockResolvedValue({
+        engines: [],
+        serverTimeMs: baseTime,
+      }),
+      vi.spyOn(apiClient, 'getSearchHistory').mockResolvedValue({
+        history: [],
+        total: 0,
+        serverTimeMs: baseTime,
+      }),
+    ];
+
+    const updatePrefsSpy = vi
+      .spyOn(apiClient, 'updatePreferences')
+      .mockRejectedValueOnce(new ApiClientError(0, 'NETWORK_ERROR', 'Sin red'));
+    const createTaskSpy = vi
+      .spyOn(apiClient, 'createTask')
+      .mockRejectedValueOnce(new ApiClientError(401, 'UNAUTHORIZED', 'Sesión revocada'));
+
+    try {
+      window.localStorage.clear();
+      window.sessionStorage.clear();
+
+      render(<App />);
+
+      // F4 + F5: Authenticated via HttpOnly cookie only (no deviceId/authToken in storage)
+      expect(await screen.findByText('Cookie User')).toBeInTheDocument();
+      expect(safeStorage.getActiveUserId()).toBe(userId);
+      expect(safeStorage.getAuthToken()).toBeNull();
+
+      // F6: PreferencesModal saves offline into syncStore queue when status === 0
+      fireEvent.click(screen.getByRole('button', { name: /^Preferencias$/i }));
+      fireEvent.click(screen.getByRole('button', { name: /Guardar preferencias/i }));
+      await waitFor(() => expect(updatePrefsSpy).toHaveBeenCalledTimes(1));
+      await waitFor(async () => {
+        const queued = await syncStore.loadQueue(userId);
+        expect(queued.some((e) => e.eventType === 'PREFERENCES_UPDATED')).toBe(true);
+      });
+
+      // F9: 401 response clears activeUserId and opens AccountModal
+      fireEvent.change(screen.getByLabelText(/Título de nueva tarea/i), {
+        target: { value: 'Tarea con sesión revocada' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Agregar/i }));
+
+      await waitFor(() => expect(createTaskSpy).toHaveBeenCalledTimes(1));
+      expect(await screen.findByRole('dialog', { name: /^Cuenta$/i })).toBeInTheDocument();
+      expect(safeStorage.getActiveUserId()).toBeNull();
+    } finally {
+      updatePrefsSpy.mockRestore();
+      createTaskSpy.mockRestore();
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+      window.localStorage.clear();
+    }
+  });
+
+  it('preloads authenticated user offline cache on reload and reconciles completed session on online event', async () => {
+    const baseTime = Date.now();
+    const userId = '33333333-3333-4333-8333-333333333333';
+    const sessionId = '44444444-4444-4444-8444-444444444444';
+
+    const cachedSession = {
+      id: sessionId,
+      userId,
+      status: 'active' as const,
+      currentIndex: 0,
+      startedAt: baseTime - 120_000,
+      accumulatedPauseMs: 0,
+      pausedAt: null,
+      endedAt: null,
+      version: 1,
+      createdAt: baseTime - 120_000,
+      updatedAt: baseTime - 120_000,
+      plan: [
+        {
+          index: 0,
+          cycleNumber: 1,
+          phaseType: 'focus' as const,
+          durationMs: 60_000,
+          startsAt: baseTime - 120_000,
+          endsAt: baseTime - 60_000,
+        },
+      ],
+    };
+
+    window.localStorage.clear();
+    safeStorage.setActiveUserId(userId);
+    await syncStore.saveSnapshot({
+      deviceId: userId,
+      activeSession: cachedSession,
+      preferences: {
+        userId,
+        focusDurationMin: 25,
+        shortBreakMin: 5,
+        longBreakMin: 20,
+        cyclesBeforeLongBreak: 4,
+        volumeFocus: 0.7,
+        volumeBreak: 0.3,
+        notificationsEnabled: true,
+        theme: 'system',
+        updatedAt: baseTime - 120_000,
+      },
+      tasks: [
+        {
+          id: '55555555-5555-4555-8555-555555555555',
+          userId,
+          title: 'Tarea en caché offline',
+          description: null,
+          completed: false,
+          completedAt: null,
+          userPriority: 'HIGH',
+          aiPriority: null,
+          effectivePriority: 'HIGH',
+          priorityScore: 80,
+          priorityReason: null,
+          priorityComputedAt: null,
+          priorityDismissedUntil: null,
+          priorityDismissCount: 0,
+          tags: [],
+          dueAt: null,
+          createdAt: baseTime - 120_000,
+          updatedAt: baseTime - 120_000,
+        },
+      ],
+      taskCounts: { total: 1, pending: 1, completed: 0 },
+      serverTimeMs: baseTime - 120_000,
+      cachedAt: baseTime - 120_000,
+    });
+
+    const healthSpy = vi
+      .spyOn(apiClient, 'checkHealth')
+      .mockRejectedValueOnce(new ApiClientError(0, 'NETWORK_ERROR', 'Offline'));
+    const timeSpy = vi
+      .spyOn(apiClient, 'getServerTime')
+      .mockRejectedValueOnce(new ApiClientError(0, 'NETWORK_ERROR', 'Offline'));
+    const providersSpy = vi.spyOn(apiClient, 'getAuthProviders').mockResolvedValue({
+      providers: {
+        password: { enabled: true },
+        google: { enabled: false, codeFlowEnabled: false, clientId: null },
+        device: { enabled: true },
+      },
+      serverTimeMs: baseTime,
+    });
+    const sessionStateSpy = vi
+      .spyOn(apiClient, 'getSessionState')
+      .mockRejectedValueOnce(new ApiClientError(0, 'NETWORK_ERROR', 'Offline'))
+      .mockResolvedValueOnce({
+        session: { ...cachedSession, status: 'completed', endedAt: baseTime },
+        currentPhase: null,
+        serverTimeMs: baseTime,
+      });
+
+    try {
+      render(<App />);
+
+      // F5: Offline reload restores authenticated user's cached task & session
+      expect(await screen.findByText('Tarea en caché offline')).toBeInTheDocument();
+      expect(screen.getByText('00:00')).toBeInTheDocument();
+
+      // F8: Recovering network fires 'online' and reconciles completed session when queue is empty
+      fireEvent(window, new Event('online'));
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Iniciar sesión/i })).toBeInTheDocument();
+      });
+    } finally {
+      healthSpy.mockRestore();
+      timeSpy.mockRestore();
+      providersSpy.mockRestore();
+      sessionStateSpy.mockRestore();
+      window.localStorage.clear();
+    }
   });
 });

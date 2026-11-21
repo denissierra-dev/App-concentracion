@@ -40,6 +40,8 @@ export interface V1RouterDeps {
   authenticate: RequestHandler;
   enableRateLimit?: boolean;
   allowedCorsOrigins?: ReadonlySet<string>;
+  enforceExternalHttps?: boolean;
+  allowPrivateNetworkHttp?: boolean;
 }
 
 export function createV1Router(deps: V1RouterDeps): Router {
@@ -114,6 +116,8 @@ export function createV1Router(deps: V1RouterDeps): Router {
       authService: deps.authService,
       authenticate: deps.authenticate,
       allowedOrigins: deps.allowedCorsOrigins,
+      enforceExternalHttps: deps.enforceExternalHttps,
+      allowPrivateNetworkHttp: deps.allowPrivateNetworkHttp,
     })
   );
   router.use(

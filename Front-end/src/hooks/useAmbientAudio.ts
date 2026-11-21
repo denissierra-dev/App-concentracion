@@ -45,6 +45,8 @@ export function useAmbientAudio({
   const effectiveTargetVolume = isMuted
     ? 0
     : Math.max(0, Math.min(1, policyVolume * localScale));
+  const effectiveTargetVolumeRef = useRef<number>(effectiveTargetVolume);
+  effectiveTargetVolumeRef.current = effectiveTargetVolume;
 
   const clearFade = useCallback(() => {
     if (fadeTimerRef.current !== null) {
@@ -104,11 +106,14 @@ export function useAmbientAudio({
     }
 
     const audio = new Audio();
-    audio.preload = 'auto';
+    const shouldAutoplay = isPlayingRef.current;
+    audio.preload = shouldAutoplay ? 'auto' : 'none';
     audio.loop = true;
     audio.volume = 0;
     audio.src = safeUrl;
-    audio.load();
+    if (shouldAutoplay) {
+      audio.load();
+    }
 
     const handleError = () => {
       setAudioError('No se pudo cargar la pista de audio');
@@ -123,12 +128,12 @@ export function useAmbientAudio({
     audio.addEventListener('canplay', handleCanPlay);
     audioRef.current = audio;
 
-    if (isPlayingRef.current) {
+    if (shouldAutoplay) {
       void audio
         .play()
         .then(() => {
           if (isPlayingRef.current) {
-            fadeTo(audio, effectiveTargetVolume);
+            fadeTo(audio, effectiveTargetVolumeRef.current);
           } else {
             audio.pause();
           }
@@ -146,9 +151,7 @@ export function useAmbientAudio({
       audio.pause();
       audio.removeAttribute('src');
     };
-    // Intentionally re-run only when selectedTrackId or tracks list changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTrackId, tracks]);
+  }, [selectedTrackId, tracks, fadeTo, clearFade]);
 
   // Apply authoritative phase volume policy & local override smoothly
   useEffect(() => {
@@ -177,12 +180,13 @@ export function useAmbientAudio({
     }
 
     try {
+      audio.preload = 'auto';
       audio.volume = 0;
       isPlayingRef.current = true;
       setIsPlaying(true);
       await audio.play();
       if (isPlayingRef.current) {
-        fadeTo(audio, effectiveTargetVolume);
+        fadeTo(audio, effectiveTargetVolumeRef.current);
       } else {
         audio.pause();
       }
@@ -191,7 +195,7 @@ export function useAmbientAudio({
       setIsPlaying(false);
       setAudioError('El navegador bloqueó la reproducción automática; intenta de nuevo');
     }
-  }, [effectiveTargetVolume, fadeTo]);
+  }, [fadeTo]);
 
   const selectTrack = useCallback((trackId: string) => {
     if (safeStorage.setSelectedTrackId(trackId)) {

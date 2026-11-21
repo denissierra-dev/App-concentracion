@@ -2,7 +2,6 @@ import { z } from 'zod';
 import type { AppTheme } from '../domain/types';
 import {
   appThemeSchema,
-  authTokenSchema,
   safeJsonParse,
   trackIdSchema,
   uuidSchema,
@@ -10,12 +9,15 @@ import {
 
 const STORAGE_KEYS = {
   deviceId: 'deepwork:v1:deviceId',
+  activeUserId: 'deepwork:v1:activeUserId',
   authToken: 'deepwork:v1:authToken',
   selectedTrackId: 'deepwork:v1:selectedTrackId',
   localMuted: 'deepwork:v1:localMuted',
   themePalette: 'deepwork:v1:themePalette',
   googlePkce: 'deepwork:v1:googlePkce',
 } as const;
+
+export const GOOGLE_PKCE_TTL_MS = 10 * 60 * 1000;
 
 const booleanSchema = z.boolean();
 
@@ -25,10 +27,12 @@ const googlePkceSchema = z
     codeVerifier: z.string().min(43).max(128),
     mode: z.enum(['login', 'link']),
     rememberMe: z.boolean(),
+    createdAt: z.number().finite().positive(),
   })
   .strict();
 
 export type GooglePkceState = z.infer<typeof googlePkceSchema>;
+export type GooglePkceInput = Omit<GooglePkceState, 'createdAt'> & { createdAt?: number };
 
 function readValidatedFromStorage<T>(
   storage: Storage,
@@ -92,21 +96,36 @@ export const safeStorage = {
     }
   },
 
-  getAuthToken(): string | null {
-    const sessionToken = readValidatedFromStorage(
-      window.sessionStorage,
-      STORAGE_KEYS.authToken,
-      authTokenSchema
-    );
-    if (sessionToken) {
-      return sessionToken;
-    }
-    return readValidatedFromStorage(window.localStorage, STORAGE_KEYS.authToken, authTokenSchema);
+  getActiveUserId(): string | null {
+    return readValidatedFromStorage(window.localStorage, STORAGE_KEYS.activeUserId, uuidSchema);
   },
-  setAuthToken(token: string, rememberMe: boolean): boolean {
+  setActiveUserId(userId: string): boolean {
+    return writeValidatedToStorage(
+      window.localStorage,
+      STORAGE_KEYS.activeUserId,
+      userId,
+      uuidSchema
+    );
+  },
+  clearActiveUserId(): void {
+    try {
+      window.localStorage.removeItem(STORAGE_KEYS.activeUserId);
+    } catch {
+      // Ignore
+    }
+  },
+
+  /**
+   * Bearer tokens are never persisted in Web Storage; authentication relies on the
+   * backend HttpOnly `dw_session` cookie. Always purges any legacy stored token.
+   */
+  getAuthToken(): string | null {
     this.clearAuthToken();
-    const target = rememberMe ? window.localStorage : window.sessionStorage;
-    return writeValidatedToStorage(target, STORAGE_KEYS.authToken, token, authTokenSchema);
+    return null;
+  },
+  setAuthToken(_token: string, _rememberMe: boolean): boolean {
+    this.clearAuthToken();
+    return false;
   },
   clearAuthToken(): void {
     try {
@@ -118,17 +137,29 @@ export const safeStorage = {
   },
 
   getGooglePkce(): GooglePkceState | null {
-    return readValidatedFromStorage(
+    const state = readValidatedFromStorage(
       window.sessionStorage,
       STORAGE_KEYS.googlePkce,
       googlePkceSchema
     );
+    if (!state) {
+      return null;
+    }
+    const ageMs = Date.now() - state.createdAt;
+    if (ageMs > GOOGLE_PKCE_TTL_MS || ageMs < -60_000) {
+      this.clearGooglePkce();
+      return null;
+    }
+    return state;
   },
-  setGooglePkce(value: GooglePkceState): boolean {
+  setGooglePkce(value: GooglePkceInput): boolean {
     return writeValidatedToStorage(
       window.sessionStorage,
       STORAGE_KEYS.googlePkce,
-      value,
+      {
+        ...value,
+        createdAt: value.createdAt ?? Date.now(),
+      },
       googlePkceSchema
     );
   },

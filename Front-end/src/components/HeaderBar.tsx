@@ -39,6 +39,7 @@ export const HeaderBar = memo(function HeaderBar({
 }: HeaderBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [secondaryOpen, setSecondaryOpen] = useState(false);
+  const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const headerCardRef = useRef<HTMLDivElement>(null);
 
@@ -177,12 +178,13 @@ export const HeaderBar = memo(function HeaderBar({
                 onClick={handleAccountClick}
                 className="liquid-pill hidden min-h-9 cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold text-heading md:inline-flex"
               >
-                {isAuthenticated && user?.avatarUrl ? (
+                {isAuthenticated && user?.avatarUrl && failedAvatarUrl !== user.avatarUrl ? (
                   <img
                     src={user.avatarUrl}
                     alt={accountLabel}
                     className="h-4 w-4 shrink-0 rounded-full object-cover"
                     referrerPolicy="no-referrer"
+                    onError={() => setFailedAvatarUrl(user.avatarUrl ?? null)}
                   />
                 ) : (
                   <span

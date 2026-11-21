@@ -74,6 +74,7 @@ export const AccountModal = memo(function AccountModal({
   const [tab, setTab] = useState<GuestTab>('login');
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [failedAvatarUrl, setFailedAvatarUrl] = useState<string | null>(null);
 
   // Login form
   const [loginIdentifier, setLoginIdentifier] = useState('');
@@ -206,12 +207,13 @@ export const AccountModal = memo(function AccountModal({
           <div className="flex flex-col gap-5">
             <div className="flex items-center justify-between gap-3 rounded-xl border border-edge bg-canvas p-4">
               <div className="flex items-center gap-3">
-                {user.avatarUrl ? (
+                {user.avatarUrl && failedAvatarUrl !== user.avatarUrl ? (
                   <img
                     src={user.avatarUrl}
                     alt={user.displayName ?? user.username ?? 'Avatar'}
                     className="h-10 w-10 rounded-full border border-edge object-cover"
                     referrerPolicy="no-referrer"
+                    onError={() => setFailedAvatarUrl(user.avatarUrl ?? null)}
                   />
                 ) : (
                   <span className="flex h-10 w-10 items-center justify-center rounded-full bg-brand text-sm font-bold text-brand-ink">

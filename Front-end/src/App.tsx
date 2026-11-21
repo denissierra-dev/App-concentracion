@@ -181,7 +181,9 @@ function filterAndSortTasksLocally(
 }
 
 export function App() {
-  const [authToken, setAuthToken] = useState<string | null>(() => safeStorage.getAuthToken());
+  const [activeUserId, setActiveUserId] = useState<string | null>(() =>
+    safeStorage.getActiveUserId()
+  );
   const [currentUser, setCurrentUser] = useState<PublicUser | null>(null);
   const [authProviders, setAuthProviders] = useState<AuthProvidersResponse['providers'] | null>(
     null
@@ -235,8 +237,8 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
   const clockOffsetMsRef = useRef<number>(0);
   const prevHasSessionRef = useRef<boolean | null>(null);
 
-  const authTokenRef = useRef<string | null>(authToken);
-  authTokenRef.current = authToken;
+  const activeUserIdRef = useRef<string | null>(activeUserId);
+  activeUserIdRef.current = activeUserId;
   const currentUserRef = useRef<PublicUser | null>(currentUser);
   currentUserRef.current = currentUser;
   const authProvidersRef = useRef<AuthProvidersResponse['providers'] | null>(authProviders);
@@ -257,16 +259,26 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
   taskCountsRef.current = taskCounts;
 
   const getAuthCredential = useCallback((): AuthCredential => {
-    const token = authTokenRef.current;
+    const user = currentUserRef.current;
     const devId = activeDeviceIdRef.current;
-    if (!token && !devId) {
-      return null;
+    if (user && user.authProvider !== 'device') {
+      // Authenticated account uses HttpOnly `dw_session` cookie (credentials: 'include').
+      return {};
     }
-    return { token, deviceId: devId };
+    if (activeUserIdRef.current && !devId) {
+      return {};
+    }
+    if (devId) {
+      return { deviceId: devId };
+    }
+    if (user !== null) {
+      return {};
+    }
+    return null;
   }, []);
 
   const getStorageKey = useCallback((): string | null => {
-    return currentUserRef.current?.id ?? activeDeviceIdRef.current;
+    return currentUserRef.current?.id ?? activeUserIdRef.current ?? activeDeviceIdRef.current;
   }, []);
 
   const getServerNowMs = useCallback(() => Date.now() + clockOffsetMsRef.current, []);
@@ -322,11 +334,28 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
     setPendingQueue([]);
     setSearchHistory([]);
     setLastSearchResponse(null);
-    setLastCompletedSummary(null);
     setStatsData(null);
     setStatsError(null);
     setActiveModal(null);
   }, []);
+
+  const handleUnauthorized = useCallback(
+    (err: unknown): boolean => {
+      if (!(err instanceof ApiClientError) || err.status !== 401) {
+        return false;
+      }
+      safeStorage.clearAuthToken();
+      safeStorage.clearActiveUserId();
+      activeUserIdRef.current = null;
+      setActiveUserId(null);
+      clearInMemoryUserState();
+      setAccountModalError('Tu sesión expiró o fue revocada. Inicia sesión nuevamente.');
+      setActiveModal('identity');
+      pushToast('Tu sesión expiró. Inicia sesión nuevamente.', 'error');
+      return true;
+    },
+    [clearInMemoryUserState, pushToast]
+  );
 
   const applyServerTime = useCallback((serverTimeMs: number) => {
     const offset = serverTimeMs - Date.now();
@@ -458,15 +487,20 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await pullFullState(auth, storageKey);
         return true;
       } catch (err) {
-        if (authEpochRef.current === epoch && err instanceof ApiClientError && err.status === 0) {
-          setServerOnline(false);
+        if (authEpochRef.current === epoch) {
+          if (handleUnauthorized(err)) {
+            return false;
+          }
+          if (err instanceof ApiClientError && err.status === 0) {
+            setServerOnline(false);
+          }
         }
         return false;
       } finally {
         flushingQueueRef.current = false;
       }
     },
-    [applyServerTime, pullFullState]
+    [applyServerTime, handleUnauthorized, pullFullState, setBannerError]
   );
 
   const loadWorkspaceData = useCallback(
@@ -500,20 +534,25 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       const epoch = ++authEpochRef.current;
       setIsBootstrapping(true);
       setBannerError(null);
+      safeStorage.clearAuthToken();
 
-      const storedId = candidateDeviceId ?? safeStorage.getDeviceId();
-      const storedToken = candidateDeviceId ? null : safeStorage.getAuthToken();
+      const storedDeviceId = candidateDeviceId ?? safeStorage.getDeviceId();
       if (candidateDeviceId) {
-        safeStorage.clearAuthToken();
-        setAuthToken(null);
+        safeStorage.clearActiveUserId();
+        activeUserIdRef.current = null;
+        setActiveUserId(null);
         setCurrentUser(null);
       }
+      const storedUserId = candidateDeviceId ? null : safeStorage.getActiveUserId();
+      const preloadKey = storedUserId ?? storedDeviceId;
 
-      if (storedId) {
-        activeDeviceIdRef.current = storedId;
+      if (preloadKey) {
+        activeUserIdRef.current = storedUserId;
+        setActiveUserId(storedUserId);
+        activeDeviceIdRef.current = storedDeviceId;
         const [cached, queued] = await Promise.all([
-          syncStore.loadSnapshot(storedId),
-          syncStore.loadQueue(storedId),
+          syncStore.loadSnapshot(preloadKey),
+          syncStore.loadQueue(preloadKey),
         ]);
         if (authEpochRef.current !== epoch) {
           return;
@@ -553,8 +592,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
 
         // Check for Google OAuth2 Authorization Code + PKCE callback
         let resolvedUser: PublicUser | null = null;
-        let activeToken = storedToken;
-        let resolvedDeviceId = storedId;
+        let resolvedDeviceId = storedDeviceId;
 
         const currentUrl = new URL(window.location.href);
         const oauthCode = currentUrl.searchParams.get('code');
@@ -570,14 +608,13 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
             setBannerError('Inicio de sesión con Google cancelado.');
           } else if (oauthCode && oauthState && pendingPkce && pendingPkce.state === oauthState) {
             if (pendingPkce.mode === 'link') {
-              const linkRes = await apiClient.linkGoogle(
-                { token: activeToken, deviceId: resolvedDeviceId },
-                {
-                  code: oauthCode,
-                  codeVerifier: pendingPkce.codeVerifier,
-                  redirectUri: getGoogleRedirectUri(),
-                }
-              );
+              const linkCred: AuthCredential =
+                storedUserId || !resolvedDeviceId ? {} : { deviceId: resolvedDeviceId };
+              const linkRes = await apiClient.linkGoogle(linkCred, {
+                code: oauthCode,
+                codeVerifier: pendingPkce.codeVerifier,
+                redirectUri: getGoogleRedirectUri(),
+              });
               resolvedUser = linkRes.user;
               pushToast('Cuenta de Google vinculada.', 'success');
             } else {
@@ -587,9 +624,6 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
                 redirectUri: getGoogleRedirectUri(),
                 rememberMe: pendingPkce.rememberMe,
               });
-              activeToken = googleRes.token;
-              safeStorage.setAuthToken(googleRes.token, pendingPkce.rememberMe);
-              setAuthToken(googleRes.token);
               resolvedUser = googleRes.user;
               pushToast('Sesión iniciada con Google.', 'success');
             }
@@ -600,22 +634,33 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
 
         if (!resolvedUser) {
           try {
-            const me = await apiClient.getMe({
-              token: activeToken,
-              deviceId: resolvedDeviceId,
-            });
+            const me = await apiClient.getMe(
+              resolvedDeviceId ? { deviceId: resolvedDeviceId } : {}
+            );
             resolvedUser = me.user;
           } catch (err) {
             if (err instanceof ApiClientError && err.status === 401) {
-              if (activeToken) {
-                safeStorage.clearAuthToken();
-                activeToken = null;
-                setAuthToken(null);
-              }
+              safeStorage.clearAuthToken();
+              safeStorage.clearActiveUserId();
+              activeUserIdRef.current = null;
+              setActiveUserId(null);
               const registered = await apiClient.registerDevice(resolvedDeviceId ?? undefined);
               resolvedDeviceId = registered.deviceId;
-              const meAfterGuest = await apiClient.getMe({ deviceId: resolvedDeviceId });
-              resolvedUser = meAfterGuest.user;
+              try {
+                const meAfterGuest = await apiClient.getMe({ deviceId: resolvedDeviceId });
+                resolvedUser = meAfterGuest.user;
+              } catch (guestMeErr) {
+                if (guestMeErr instanceof ApiClientError && guestMeErr.status === 401) {
+                  resolvedUser = {
+                    id: registered.user.id,
+                    authProvider: 'device',
+                    deviceId: registered.deviceId,
+                    createdAt: registered.user.createdAt,
+                  };
+                } else {
+                  throw guestMeErr;
+                }
+              }
             } else {
               throw err;
             }
@@ -628,21 +673,29 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
 
         currentUserRef.current = resolvedUser;
         setCurrentUser(resolvedUser);
+        safeStorage.setActiveUserId(resolvedUser.id);
+        activeUserIdRef.current = resolvedUser.id;
+        setActiveUserId(resolvedUser.id);
+
         if (resolvedUser.deviceId) {
           resolvedDeviceId = resolvedUser.deviceId;
           activeDeviceIdRef.current = resolvedDeviceId;
           safeStorage.setDeviceId(resolvedDeviceId);
           setDeviceId(resolvedDeviceId);
-        } else {
+        } else if (resolvedUser.authProvider === 'device') {
           activeDeviceIdRef.current = resolvedDeviceId;
+        } else {
+          activeDeviceIdRef.current = null;
         }
 
         const storageKey = resolvedUser.id ?? resolvedDeviceId;
         if (storageKey) {
-          const authCred: AuthCredential = {
-            token: activeToken,
-            deviceId: resolvedDeviceId,
-          };
+          const authCred: AuthCredential =
+            resolvedUser.authProvider !== 'device'
+              ? {}
+              : resolvedDeviceId
+                ? { deviceId: resolvedDeviceId }
+                : {};
           await loadWorkspaceData(authCred, storageKey, epoch);
         }
       } catch (err) {
@@ -650,14 +703,16 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
           return;
         }
         setServerOnline(false);
-        setBannerError(formatError(err));
+        if (!handleUnauthorized(err)) {
+          setBannerError(formatError(err));
+        }
       } finally {
         if (authEpochRef.current === epoch) {
           setIsBootstrapping(false);
         }
       }
     },
-    [applyServerTime, formatError, loadWorkspaceData]
+    [applyServerTime, formatError, handleUnauthorized, loadWorkspaceData, pushToast, setBannerError]
   );
 
   useEffect(() => {
@@ -669,46 +724,96 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
     document.documentElement.setAttribute('data-theme', appTheme);
   }, [appTheme]);
 
+  const reconcileSessionFromServer = useCallback(
+    async (auth: AuthCredential, storageKey: string, sessionId: string) => {
+      const epoch = authEpochRef.current;
+      try {
+        const res = await apiClient.getSessionState(auth, sessionId);
+        if (authEpochRef.current !== epoch || getStorageKey() !== storageKey) {
+          return;
+        }
+        applyServerTime(res.serverTimeMs);
+        setServerOnline(true);
+        if (!res.session || res.session.status === 'completed' || res.session.status === 'reset') {
+          setSession(null);
+          setActivePhaseType(null);
+          setLastCompletedSummary('¡Sesión completada!');
+          await persistSnapshot(
+            storageKey,
+            null,
+            preferencesRef.current,
+            tasksRef.current,
+            taskCountsRef.current,
+            res.serverTimeMs
+          );
+        } else {
+          setSession(res.session);
+          await persistSnapshot(
+            storageKey,
+            res.session,
+            preferencesRef.current,
+            tasksRef.current,
+            taskCountsRef.current,
+            res.serverTimeMs
+          );
+        }
+      } catch (err) {
+        if (authEpochRef.current !== epoch) {
+          return;
+        }
+        if (err instanceof ApiClientError && err.status === 0) {
+          setServerOnline(false);
+        } else {
+          handleUnauthorized(err);
+        }
+      }
+    },
+    [applyServerTime, getStorageKey, handleUnauthorized, persistSnapshot, setLastCompletedSummary]
+  );
+
   // Flush pending offline queue on reconnect, visibilitychange, and hourly backup
   useEffect(() => {
-    const scopeKey = currentUser?.id ?? deviceId;
+    const scopeKey = currentUser?.id ?? activeUserId ?? deviceId;
     if (!scopeKey) {
       return;
     }
 
     const handleOnline = () => {
-      const auth = getAuthCredential();
-      if (auth) {
-        void flushSyncQueue(auth, scopeKey);
+      if (!currentUserRef.current && !activeDeviceIdRef.current) {
+        void bootstrapForDevice();
+        return;
       }
-    };
-
-    const handleVisibility = () => {
       const auth = getAuthCredential();
       if (!auth) {
         return;
       }
       void flushSyncQueue(auth, scopeKey).then((didFlush) => {
         const currentSession = sessionRef.current;
-        if (
-          !didFlush &&
-          document.visibilityState === 'visible' &&
-          currentSession?.status === 'active'
-        ) {
-          void apiClient
-            .getSessionState(auth, currentSession.id)
-            .then((res) => {
-              applyServerTime(res.serverTimeMs);
-              if (res.session?.status === 'completed' || res.session?.status === 'reset') {
-                setSession(null);
-                setActivePhaseType(null);
-              } else if (res.session) {
-                setSession(res.session);
-              }
-            })
-            .catch(() => {
-              // Silent reconnect failure; user retains local plan
-            });
+        if (!didFlush && currentSession?.status === 'active') {
+          const snap = deriveTimerSnapshot(currentSession, getServerNowMs());
+          if (snap?.isPlanCompleted) {
+            void reconcileSessionFromServer(auth, scopeKey, currentSession.id);
+          }
+        }
+      });
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') {
+        return;
+      }
+      if (!currentUserRef.current && !activeDeviceIdRef.current) {
+        void bootstrapForDevice();
+        return;
+      }
+      const auth = getAuthCredential();
+      if (!auth) {
+        return;
+      }
+      void flushSyncQueue(auth, scopeKey).then((didFlush) => {
+        const currentSession = sessionRef.current;
+        if (!didFlush && currentSession?.status === 'active') {
+          void reconcileSessionFromServer(auth, scopeKey, currentSession.id);
         }
       });
     };
@@ -728,7 +833,16 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       document.removeEventListener('visibilitychange', handleVisibility);
       window.clearInterval(hourlyId);
     };
-  }, [currentUser?.id, deviceId, flushSyncQueue, getAuthCredential, applyServerTime]);
+  }, [
+    activeUserId,
+    bootstrapForDevice,
+    currentUser?.id,
+    deviceId,
+    flushSyncQueue,
+    getAuthCredential,
+    getServerNowMs,
+    reconcileSessionFromServer,
+  ]);
 
   const ambientAudio = useAmbientAudio({
     tracks,
@@ -772,35 +886,17 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
   const handlePlanCompleted = useCallback(
     (completedSessionId: string) => {
       const auth = getAuthCredential();
-      if (!auth || completedReconcileInFlightRef.current === completedSessionId) {
+      const storageKey = getStorageKey();
+      if (!auth || !storageKey || completedReconcileInFlightRef.current === completedSessionId) {
         return;
       }
 
-      const epoch = authEpochRef.current;
       completedReconcileInFlightRef.current = completedSessionId;
-      void apiClient
-        .getSessionState(auth, completedSessionId)
-        .then((res) => {
-          if (authEpochRef.current !== epoch) {
-            return;
-          }
-          applyServerTime(res.serverTimeMs);
-          if (res.session && (res.session.status === 'completed' || res.session.status === 'reset')) {
-            setSession(null);
-            setActivePhaseType(null);
-            setLastCompletedSummary('¡Sesión completada!');
-          } else {
-            setSession(res.session);
-          }
-        })
-        .catch(() => {
-          // Keep local state if offline; user retains control
-        })
-        .finally(() => {
-          completedReconcileInFlightRef.current = null;
-        });
+      void reconcileSessionFromServer(auth, storageKey, completedSessionId).finally(() => {
+        completedReconcileInFlightRef.current = null;
+      });
     },
-    [applyServerTime, getAuthCredential]
+    [getAuthCredential, getStorageKey, reconcileSessionFromServer]
   );
 
   const handleStartSession = useCallback(
@@ -812,7 +908,6 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       }
       setIsMutating(true);
       setBannerError(null);
-      setLastCompletedSummary(null);
 
       try {
         const res = await apiClient.createSession(auth, {
@@ -831,6 +926,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
           res.serverTimeMs
         );
       } catch (err) {
+        if (handleUnauthorized(err)) {
+          return;
+        }
         if (err instanceof ApiClientError && err.code === 'ACTIVE_SESSION_EXISTS') {
           await pullFullState(auth, storageKey);
         }
@@ -839,7 +937,16 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         setIsMutating(false);
       }
     },
-    [applyServerTime, formatError, getAuthCredential, getStorageKey, persistSnapshot, pullFullState]
+    [
+      applyServerTime,
+      formatError,
+      getAuthCredential,
+      getStorageKey,
+      handleUnauthorized,
+      persistSnapshot,
+      pullFullState,
+      setBannerError,
+    ]
   );
 
   const runSessionControl = useCallback(
@@ -895,6 +1002,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
           res.serverTimeMs
         );
       } catch (err) {
+        if (handleUnauthorized(err)) {
+          return;
+        }
         if (err instanceof ApiClientError && err.code === 'VERSION_CONFLICT') {
           await pullFullState(auth, storageKey);
           setBannerError('La sesión cambió en otro dispositivo; se actualizó el estado.');
@@ -938,8 +1048,11 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getAuthCredential,
       getServerNowMs,
       getStorageKey,
+      handleUnauthorized,
       persistSnapshot,
       pullFullState,
+      setBannerError,
+      setLastCompletedSummary,
     ]
   );
 
@@ -1033,11 +1146,21 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await pullFullState(auth, storageKey);
       }
     } catch (err) {
-      setBannerError(formatError(err));
+      if (!handleUnauthorized(err)) {
+        setBannerError(formatError(err));
+      }
     } finally {
       setIsMutating(false);
     }
-  }, [flushSyncQueue, formatError, getAuthCredential, getStorageKey, pullFullState]);
+  }, [
+    flushSyncQueue,
+    formatError,
+    getAuthCredential,
+    getStorageKey,
+    handleUnauthorized,
+    pullFullState,
+    setBannerError,
+  ]);
 
   const handleRefreshSync = useCallback(() => {
     if (getStorageKey()) {
@@ -1077,6 +1200,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
           );
         }
       } catch (err) {
+        if (handleUnauthorized(err)) {
+          return;
+        }
         if (err instanceof ApiClientError && err.status === 0) {
           setServerOnline(false);
           const cached = await syncStore.loadSnapshot(storageKey);
@@ -1094,7 +1220,16 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         }
       }
     },
-    [applyServerTime, formatError, getAuthCredential, getServerNowMs, getStorageKey, persistSnapshot]
+    [
+      applyServerTime,
+      formatError,
+      getAuthCredential,
+      getServerNowMs,
+      getStorageKey,
+      handleUnauthorized,
+      persistSnapshot,
+      setBannerError,
+    ]
   );
 
   // --- Tasks CRUD Handlers (Phase 5 + 6.0) ---
@@ -1106,11 +1241,11 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       userPriority: UserTaskPriority;
       tags: string[];
       dueAt: number | null;
-    }) => {
+    }): Promise<boolean> => {
       const auth = getAuthCredential();
       const storageKey = getStorageKey();
       if (!auth || !storageKey) {
-        return;
+        return false;
       }
       setBannerError(null);
       const taskId = generateUuid();
@@ -1183,6 +1318,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         if (res.task.tags.length > 0) {
           void refreshTaskTags(auth);
         }
+        return true;
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 0) {
           setServerOnline(false);
@@ -1209,13 +1345,17 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
             taskCountsRef.current,
             getServerNowMs()
           );
+          return true;
         } else {
           setTasks((current) => {
             const rolledBack = current.filter((t) => t.id !== taskId);
             setTaskCounts(computeCounts(rolledBack));
             return rolledBack;
           });
-          setBannerError(formatError(err));
+          if (!handleUnauthorized(err)) {
+            setBannerError(formatError(err));
+          }
+          return false;
         }
       }
     },
@@ -1226,8 +1366,10 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getServerNowMs,
       getStorageKey,
       handleTaskQueryChange,
+      handleUnauthorized,
       persistSnapshot,
       refreshTaskTags,
+      setBannerError,
     ]
   );
 
@@ -1311,7 +1453,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
             setTaskCounts(computeCounts(rolledBack));
             return rolledBack;
           });
-          setBannerError(formatError(err));
+          if (!handleUnauthorized(err)) {
+            setBannerError(formatError(err));
+          }
         }
       }
     },
@@ -1322,7 +1466,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getServerNowMs,
       getStorageKey,
       handleTaskQueryChange,
+      handleUnauthorized,
       persistSnapshot,
+      setBannerError,
     ]
   );
 
@@ -1336,11 +1482,11 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         tags: string[];
         dueAt: number | null;
       }
-    ) => {
+    ): Promise<boolean> => {
       const auth = getAuthCredential();
       const storageKey = getStorageKey();
       if (!auth || !storageKey) {
-        return;
+        return false;
       }
       setBannerError(null);
       const eventId = generateUuid();
@@ -1390,6 +1536,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         if (!tagsEqual(previousTask?.tags ?? [], res.task.tags)) {
           void refreshTaskTags(auth);
         }
+        return true;
       } catch (err) {
         if (err instanceof ApiClientError && err.status === 0) {
           setServerOnline(false);
@@ -1410,13 +1557,17 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
             taskCountsRef.current,
             getServerNowMs()
           );
+          return true;
         } else {
           if (previousTask) {
             setTasks((current) =>
               current.map((item) => (item.id === taskId ? previousTask : item))
             );
           }
-          setBannerError(formatError(err));
+          if (!handleUnauthorized(err)) {
+            setBannerError(formatError(err));
+          }
+          return false;
         }
       }
     },
@@ -1427,8 +1578,10 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getServerNowMs,
       getStorageKey,
       handleTaskQueryChange,
+      handleUnauthorized,
       persistSnapshot,
       refreshTaskTags,
+      setBannerError,
     ]
   );
 
@@ -1498,7 +1651,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
               return restored;
             });
           }
-          setBannerError(formatError(err));
+          if (!handleUnauthorized(err)) {
+            setBannerError(formatError(err));
+          }
         }
       }
     },
@@ -1508,8 +1663,10 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getAuthCredential,
       getServerNowMs,
       getStorageKey,
+      handleUnauthorized,
       persistSnapshot,
       refreshTaskTags,
+      setBannerError,
     ]
   );
 
@@ -1545,7 +1702,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
           ]);
         }
       } catch (err) {
-        if (authEpochRef.current === epoch) {
+        if (authEpochRef.current === epoch && !handleUnauthorized(err)) {
           setSearchError(formatError(err));
         }
       } finally {
@@ -1554,7 +1711,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         }
       }
     },
-    [applyServerTime, formatError, getAuthCredential]
+    [applyServerTime, formatError, getAuthCredential, handleUnauthorized]
   );
 
   const handleDeleteSearchHistoryEntry = useCallback(
@@ -1567,10 +1724,12 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await apiClient.deleteSearchHistoryEntry(auth, entryId);
         setSearchHistory((prev) => prev.filter((item) => item.id !== entryId));
       } catch (err) {
-        setSearchError(formatError(err));
+        if (!handleUnauthorized(err)) {
+          setSearchError(formatError(err));
+        }
       }
     },
-    [formatError, getAuthCredential]
+    [formatError, getAuthCredential, handleUnauthorized]
   );
 
   const handleClearSearchHistory = useCallback(
@@ -1583,10 +1742,12 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await apiClient.clearSearchHistory(auth, engine);
         setSearchHistory((prev) => (engine ? prev.filter((item) => item.engine !== engine) : []));
       } catch (err) {
-        setSearchError(formatError(err));
+        if (!handleUnauthorized(err)) {
+          setSearchError(formatError(err));
+        }
       }
     },
-    [formatError, getAuthCredential]
+    [formatError, getAuthCredential, handleUnauthorized]
   );
 
   const handleSavePreferences = useCallback(
@@ -1626,10 +1787,51 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         }
         const policyRes = await apiClient.getAudioPolicy(auth);
         setVolumePolicy(policyRes.volumePolicy);
+        setServerOnline(true);
         setActiveModal((prev) => (prev === 'prefs' ? null : prev));
         pushToast('Preferencias guardadas.', 'success');
       } catch (err) {
-        setBannerError(formatError(err));
+        if (err instanceof ApiClientError && err.status === 0) {
+          setServerOnline(false);
+          const nowMs = getServerNowMs();
+          const currentPrefs = preferencesRef.current;
+          const optimisticPrefs: Preference | null = currentPrefs
+            ? {
+                ...currentPrefs,
+                ...patch,
+                updatedAt: nowMs,
+              }
+            : null;
+          if (optimisticPrefs) {
+            setPreferences(optimisticPrefs);
+          }
+          const queued = await syncStore.enqueueEvent(storageKey, {
+            eventId: generateUuid(),
+            entityType: 'preference',
+            entityId: storageKey,
+            eventType: 'PREFERENCES_UPDATED',
+            clientTimestamp: Date.now(),
+            payload: patch,
+          });
+          setPendingQueue(queued);
+          await persistSnapshot(
+            storageKey,
+            sessionRef.current,
+            optimisticPrefs,
+            tasksRef.current,
+            taskCountsRef.current,
+            nowMs
+          );
+          setVolumePolicy({
+            focus: patch.volumeFocus,
+            short_break: patch.volumeBreak,
+            long_break: patch.volumeBreak,
+          });
+          setActiveModal((prev) => (prev === 'prefs' ? null : prev));
+          pushToast('Preferencias guardadas sin conexión; se sincronizarán al reconectar.', 'info');
+        } else if (!handleUnauthorized(err)) {
+          setBannerError(formatError(err));
+        }
       } finally {
         setIsMutating(false);
       }
@@ -1640,6 +1842,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getAuthCredential,
       getServerNowMs,
       getStorageKey,
+      handleUnauthorized,
       persistSnapshot,
       pushToast,
       setBannerError,
@@ -1704,7 +1907,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
           );
         } else {
           setPreferences(currentPrefs);
-          setBannerError(formatError(err));
+          if (!handleUnauthorized(err)) {
+            setBannerError(formatError(err));
+          }
         }
       }
     },
@@ -1715,7 +1920,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       getAuthCredential,
       getServerNowMs,
       getStorageKey,
+      handleUnauthorized,
       persistSnapshot,
+      setBannerError,
     ]
   );
 
@@ -1726,25 +1933,29 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
     [handleSelectTheme]
   );
 
-  const refreshAuthSessions = useCallback(async (auth: AuthCredential) => {
-    const epoch = authEpochRef.current;
-    setIsLoadingAuthSessions(true);
-    try {
-      const res = await apiClient.getAuthSessions(auth);
-      if (authEpochRef.current !== epoch) {
-        return;
+  const refreshAuthSessions = useCallback(
+    async (auth: AuthCredential) => {
+      const epoch = authEpochRef.current;
+      setIsLoadingAuthSessions(true);
+      try {
+        const res = await apiClient.getAuthSessions(auth);
+        if (authEpochRef.current !== epoch) {
+          return;
+        }
+        setAuthSessions(res.sessions);
+      } catch (err) {
+        if (authEpochRef.current === epoch) {
+          setAuthSessions([]);
+          handleUnauthorized(err);
+        }
+      } finally {
+        if (authEpochRef.current === epoch) {
+          setIsLoadingAuthSessions(false);
+        }
       }
-      setAuthSessions(res.sessions);
-    } catch {
-      if (authEpochRef.current === epoch) {
-        setAuthSessions([]);
-      }
-    } finally {
-      if (authEpochRef.current === epoch) {
-        setIsLoadingAuthSessions(false);
-      }
-    }
-  }, []);
+    },
+    [handleUnauthorized]
+  );
 
   const handleOpenIdentity = useCallback(() => {
     setAccountModalError(null);
@@ -1802,6 +2013,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         if (authEpochRef.current !== epoch || getStorageKey() !== storageKey) {
           return;
         }
+        if (handleUnauthorized(err)) {
+          return;
+        }
         if (err instanceof ApiClientError && err.status === 0) {
           setServerOnline(false);
         }
@@ -1812,7 +2026,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         }
       }
     },
-    [applyServerTime, formatError, getAuthCredential, getStorageKey]
+    [applyServerTime, formatError, getAuthCredential, getStorageKey, handleUnauthorized]
   );
 
   const handleOpenStats = useCallback(() => {
@@ -1865,6 +2079,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         if (authEpochRef.current !== epoch || getStorageKey() !== storageKey) {
           return;
         }
+        if (handleUnauthorized(err)) {
+          return;
+        }
         if (err instanceof ApiClientError && err.status === 0) {
           setServerOnline(false);
         }
@@ -1875,29 +2092,26 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         }
       }
     },
-    [formatError, getAuthCredential, getStorageKey]
+    [formatError, getAuthCredential, getStorageKey, handleUnauthorized]
   );
 
   const applyAuthenticatedUser = useCallback(
-    async (user: PublicUser, token: string, rememberMe: boolean) => {
-      safeStorage.setAuthToken(token, rememberMe);
-      setAuthToken(token);
-      authTokenRef.current = token;
+    async (user: PublicUser) => {
+      safeStorage.clearAuthToken();
       clearInMemoryUserState();
       const epoch = authEpochRef.current;
       currentUserRef.current = user;
       setCurrentUser(user);
+      safeStorage.setActiveUserId(user.id);
+      activeUserIdRef.current = user.id;
+      setActiveUserId(user.id);
       if (user.deviceId) {
         activeDeviceIdRef.current = user.deviceId;
         safeStorage.setDeviceId(user.deviceId);
         setDeviceId(user.deviceId);
       }
       setActiveModal((prev) => (prev === 'identity' ? null : prev));
-      await loadWorkspaceData(
-        { token, deviceId: user.deviceId ?? activeDeviceIdRef.current },
-        user.id,
-        epoch
-      );
+      await loadWorkspaceData({}, user.id, epoch);
     },
     [clearInMemoryUserState, loadWorkspaceData]
   );
@@ -1908,7 +2122,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       setAccountModalError(null);
       try {
         const res = await apiClient.login(input);
-        await applyAuthenticatedUser(res.user, res.token, input.rememberMe);
+        await applyAuthenticatedUser(res.user);
         pushToast('Sesión iniciada.', 'success');
       } catch (err) {
         setAccountModalError(formatError(err));
@@ -1931,7 +2145,7 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       setAccountModalError(null);
       try {
         const res = await apiClient.register(input);
-        await applyAuthenticatedUser(res.user, res.token, input.rememberMe);
+        await applyAuthenticatedUser(res.user);
         pushToast('Cuenta creada e iniciada.', 'success');
       } catch (err) {
         setAccountModalError(formatError(err));
@@ -1942,19 +2156,26 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
     [applyAuthenticatedUser, formatError, pushToast]
   );
 
-  const handleGoogleLogin = useCallback(async (rememberMe: boolean) => {
-    const clientId = authProvidersRef.current?.google.clientId;
-    if (!clientId) {
-      setAccountModalError('Google Sign-In no está configurado.');
-      return;
-    }
-    setAccountModalError(null);
-    await startGoogleOAuthRedirect({
-      clientId,
-      mode: 'login',
-      rememberMe,
-    });
-  }, []);
+  const handleGoogleLogin = useCallback(
+    async (rememberMe: boolean) => {
+      const clientId = authProvidersRef.current?.google.clientId;
+      if (!clientId) {
+        setAccountModalError('Google Sign-In no está configurado.');
+        return;
+      }
+      setAccountModalError(null);
+      try {
+        await startGoogleOAuthRedirect({
+          clientId,
+          mode: 'login',
+          rememberMe,
+        });
+      } catch (err) {
+        setAccountModalError(formatError(err));
+      }
+    },
+    [formatError]
+  );
 
   const handleLinkGoogle = useCallback(async () => {
     const clientId = authProvidersRef.current?.google.clientId;
@@ -1963,12 +2184,16 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       return;
     }
     setAccountModalError(null);
-    await startGoogleOAuthRedirect({
-      clientId,
-      mode: 'link',
-      rememberMe: true,
-    });
-  }, []);
+    try {
+      await startGoogleOAuthRedirect({
+        clientId,
+        mode: 'link',
+        rememberMe: true,
+      });
+    } catch (err) {
+      setAccountModalError(formatError(err));
+    }
+  }, [formatError]);
 
   const handleLogout = useCallback(async () => {
     const auth = getAuthCredential();
@@ -1979,8 +2204,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await apiClient.logout(auth).catch(() => undefined);
       }
       safeStorage.clearAuthToken();
-      setAuthToken(null);
-      authTokenRef.current = null;
+      safeStorage.clearActiveUserId();
+      activeUserIdRef.current = null;
+      setActiveUserId(null);
       clearInMemoryUserState();
       setActiveModal(null);
       pushToast('Sesión cerrada.', 'info');
@@ -2001,18 +2227,28 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await apiClient.logoutAll(auth);
       }
       safeStorage.clearAuthToken();
-      setAuthToken(null);
-      authTokenRef.current = null;
+      safeStorage.clearActiveUserId();
+      activeUserIdRef.current = null;
+      setActiveUserId(null);
       clearInMemoryUserState();
       setActiveModal(null);
       pushToast('Se cerraron todas las sesiones.', 'info');
       await bootstrapForDevice();
     } catch (err) {
-      setAccountModalError(formatError(err));
+      if (!handleUnauthorized(err)) {
+        setAccountModalError(formatError(err));
+      }
     } finally {
       setIsAuthSubmitting(false);
     }
-  }, [bootstrapForDevice, clearInMemoryUserState, formatError, getAuthCredential, pushToast]);
+  }, [
+    bootstrapForDevice,
+    clearInMemoryUserState,
+    formatError,
+    getAuthCredential,
+    handleUnauthorized,
+    pushToast,
+  ]);
 
   const handleRevokeAuthSession = useCallback(
     async (sessionId: string) => {
@@ -2026,12 +2262,14 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
         await apiClient.revokeAuthSession(auth, sessionId);
         setAuthSessions((prev) => prev.filter((item) => item.id !== sessionId));
       } catch (err) {
-        setAccountModalError(formatError(err));
+        if (!handleUnauthorized(err)) {
+          setAccountModalError(formatError(err));
+        }
       } finally {
         setIsAuthSubmitting(false);
       }
     },
-    [formatError, getAuthCredential]
+    [formatError, getAuthCredential, handleUnauthorized]
   );
 
   const handleCloseIdentity = useCallback(
@@ -2044,7 +2282,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
       setActiveModal(null);
       clearInMemoryUserState();
       safeStorage.clearAuthToken();
-      setAuthToken(null);
+      safeStorage.clearActiveUserId();
+      activeUserIdRef.current = null;
+      setActiveUserId(null);
       safeStorage.setDeviceId(uuid);
       await bootstrapForDevice(uuid);
     },
@@ -2054,7 +2294,9 @@ type ActiveModal = 'prefs' | 'identity' | 'audio' | 'timeline' | 'search' | 'sta
   const handleResetNewDevice = useCallback(async () => {
     setActiveModal(null);
     safeStorage.clearAuthToken();
-    setAuthToken(null);
+    safeStorage.clearActiveUserId();
+    activeUserIdRef.current = null;
+    setActiveUserId(null);
     safeStorage.clearDeviceId();
     clearInMemoryUserState();
     await bootstrapForDevice();
